@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+build/
+dist_pkg/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Local workspace book artifacts & secrets
+.env
+books/*/source.pdf
+books/*/dist/
+books/*/.dragoman/
+.pytest_cache/
