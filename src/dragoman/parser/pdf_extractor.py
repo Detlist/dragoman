@@ -1,4 +1,4 @@
-"""PDF-to-DocumentAST parser preserving italics, bold, superscript endnotes, epigraphs, and blockquotes."""
+"""PDF-to-DocumentAST parser with line-level baseline coalescing, gutter noise filtering, and cross-page stitching."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import pymupdf as fitz  # PyMuPDF
 
 from dragoman.models import ASTBlock, BlockType, ChapterAST, DocumentAST, OriginalEndnote
 from dragoman.parser.text_cleaner import (
+    RE_TERMINAL_PUNCT,
     dehyphenate_linebreaks,
     is_running_folio_line,
     normalize_unicode_and_ligatures,
@@ -21,35 +22,80 @@ from dragoman.parser.text_cleaner import (
 
 
 @dataclass
-class RawVisualBlock:
-    page_num: int
+class PageLine:
     x0: float
     y0: float
     x1: float
     y1: float
     font_size: float
     is_bold: bool
-    is_italic_dominant: bool
-    text: str
+    is_italic: bool
+    md_text: str
+    plain_text: str
 
 
 @dataclass
-class RawChapterBucket:
-    chapter_id: str
-    title: str
-    order: int
-    start_page: int
-    end_page: int
-    blocks: list[RawVisualBlock] = field(default_factory=list)
+class RawVisualBlock:
+    page_num: int
+    x0: float
+    body_x0: float
+    y0: float
+    x1: float
+    y1: float
+    font_size: float
+    page_body_size: float
+    is_bold: bool
+    is_italic_dominant: bool
+    line_count: int
+    text: str
 
 
 RE_NOTE_LINE_START = re.compile(r"^\s*(\d{1,3})[.)\s]+(.+)$")
 RE_CHAPTER_NUM_ONLY = re.compile(r"^\s*(?:chapter\s+)?(\d{1,2}|[IVXLC]{1,6})\s*$", re.IGNORECASE)
+RE_LIST_START = re.compile(r"^(?:\d{1,2}[.)]|[•–])\s+[A-Z“\"'(\[]")
 
 
-def _format_line_spans(spans: list[dict], body_size: float, chapter_id: str) -> tuple[str, float, bool, bool]:
-    """Convert PyMuPDF line spans into Markdown (*italic*, **bold**, [^note]) plus typographic stats."""
+def _is_scanner_gutter_noise(
+    plain: str,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    p_width: float,
+    p_height: float,
+    font_size: float,
+    body_size: float,
+) -> bool:
+    """Filter out binding-gutter shadows and edge OCR speckle noise common in scanned books."""
+    s = plain.strip()
+    if not s:
+        return True
+    # Extreme left/right scanner edges outside text column
+    if x1 < p_width * 0.125 or x0 > p_width * 0.89:
+        return True
+    # Giant fake font sizes produced by vertical black scan borders
+    if font_size > body_size * 2.7:
+        return True
+    alnum = sum(1 for c in s if c.isalnum())
+    if alnum == 0:
+        return True
+    # Top/bottom extreme edge 1-3 char OCR specks (e.g. 'po', 'a', 'i', 'r')
+    if (y0 < p_height * 0.068 or y1 > p_height * 0.91) and alnum <= 3 and not s.isdigit():
+        return True
+    # Garbage symbol ratio check (e.g., "I· (····" or "11 | ! i")
+    non_ws = sum(1 for c in s if not c.isspace())
+    if non_ws >= 3 and (alnum / non_ws) < 0.35:
+        return True
+    # Margin vertical bar artifacts made solely of I, l, 1, i, |, !, ', .
+    if len(s) <= 12 and all(c in "Il1i|!.,'’:;-\" " for c in s) and not s.strip().isdigit():
+        return True
+    return False
+
+
+def _format_line_spans(spans: list[dict], body_size: float, chapter_id: str) -> tuple[str, str, float, bool, bool]:
+    """Convert PyMuPDF line spans into Markdown (*italic*, **bold**, [^note]) plus plain text & stats."""
     parts: list[str] = []
+    plain_parts: list[str] = []
     sizes: list[float] = []
     bold_chars = 0
     italic_chars = 0
@@ -63,16 +109,23 @@ def _format_line_spans(spans: list[dict], body_size: float, chapter_id: str) -> 
         size = float(sp.get("size", body_size))
         font_name = (sp.get("font") or "").lower()
 
+        stripped = raw_txt.strip()
+        if not stripped:
+            parts.append(" ")
+            plain_parts.append(" ")
+            continue
+
+        # Ignore sub-4pt OCR dust dots
+        if size < 4.0 and not stripped.isalnum():
+            continue
+
         is_super = bool(flags & 1) or (
-            size < body_size * 0.78 and raw_txt.strip().isdigit() and len(raw_txt.strip()) <= 3
+            size < body_size * 0.76 and stripped.isdigit() and len(stripped) <= 2
         )
         is_italic = bool(flags & 2) or ("italic" in font_name) or ("oblique" in font_name)
         is_bold = bool(flags & 16) or ("bold" in font_name)
 
-        stripped = raw_txt.strip()
-        if not stripped:
-            parts.append(" ")
-            continue
+        plain_parts.append(raw_txt)
 
         if is_super and stripped.isdigit():
             parts.append(f"[^{chapter_id}_n{stripped}]")
@@ -89,9 +142,11 @@ def _format_line_spans(spans: list[dict], body_size: float, chapter_id: str) -> 
         lead_ws = " " if raw_txt[0].isspace() else ""
         trail_ws = " " if raw_txt[-1].isspace() else ""
 
-        if is_bold and is_italic:
+        # Avoid wrapping single words in bold if OCR randomly hallucinated bold on 1 word;
+        # keep italics faithfully as philosophy books rely heavily on 1-2 word italic terms!
+        if is_bold and is_italic and n >= 3:
             formatted = f"***{stripped}***"
-        elif is_bold:
+        elif is_bold and n >= 4:
             formatted = f"**{stripped}**"
         elif is_italic:
             formatted = f"*{stripped}*"
@@ -101,14 +156,230 @@ def _format_line_spans(spans: list[dict], body_size: float, chapter_id: str) -> 
         parts.append(f"{lead_ws}{formatted}{trail_ws}")
 
     joined = "".join(parts)
-    # Coalesce adjacent identical markdown wrappers: "*On* *the*" -> "*On the*"
     joined = re.sub(r"\*(\s+)\*", r"\1", joined)
     joined = re.sub(r"\*\*(\s+)\*\*", r"\1", joined)
+    plain = re.sub(r"\s+", " ", "".join(plain_parts)).strip()
 
     avg_size = statistics.median(sizes) if sizes else body_size
     bold_dom = total_chars > 0 and (bold_chars / total_chars) > 0.65
     italic_dom = total_chars > 0 and (italic_chars / total_chars) > 0.70
-    return joined.strip(), avg_size, bold_dom, italic_dom
+    return joined.strip(), plain, avg_size, bold_dom, italic_dom
+
+
+def _extract_clean_page_lines(
+    page: fitz.Page, global_body_size: float, chapter_id: str
+) -> list[PageLine]:
+    """Extract all valid horizontal text lines on a page, coalescing split segments on the same baseline."""
+    p_width = float(page.rect.width)
+    p_height = float(page.rect.height)
+    d = page.get_text("dict")
+    raw_lines: list[PageLine] = []
+
+    for b in d.get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        for line in b.get("lines", []):
+            lx0, ly0, lx1, ly1 = (float(v) for v in line["bbox"])
+            md_txt, plain_txt, l_sz, l_bold, l_italic = _format_line_spans(
+                line.get("spans", []), global_body_size, chapter_id
+            )
+            if not plain_txt:
+                continue
+            if is_running_folio_line(plain_txt, ly0, ly1, p_height):
+                continue
+            if _is_scanner_gutter_noise(plain_txt, lx0, ly0, lx1, ly1, p_width, p_height, l_sz, global_body_size):
+                continue
+            raw_lines.append(
+                PageLine(
+                    x0=lx0,
+                    y0=ly0,
+                    x1=lx1,
+                    y1=ly1,
+                    font_size=l_sz,
+                    is_bold=l_bold,
+                    is_italic=l_italic,
+                    md_text=md_txt,
+                    plain_text=plain_txt,
+                )
+            )
+
+    if not raw_lines:
+        return []
+
+    # Cluster fragments into horizontal visual rows by vertical center (tolerance ~6.0pt < half line-height),
+    # then sort fragments strictly left-to-right by x0 within each row!
+    raw_lines.sort(key=lambda ln: 0.5 * (ln.y0 + ln.y1))
+    row_clusters: list[list[PageLine]] = [[raw_lines[0]]]
+    for ln in raw_lines[1:]:
+        cur_row = row_clusters[-1]
+        row_ymid = sum(0.5 * (x.y0 + x.y1) for x in cur_row) / len(cur_row)
+        ln_ymid = 0.5 * (ln.y0 + ln.y1)
+        if abs(ln_ymid - row_ymid) <= 6.0:
+            cur_row.append(ln)
+        else:
+            row_clusters.append([ln])
+
+    coalesced: list[PageLine] = []
+    for row in row_clusters:
+        if len(row) == 1:
+            coalesced.append(row[0])
+            continue
+        row.sort(key=lambda x: x.x0)
+        acc = row[0]
+        for seg in row[1:]:
+            gap = seg.x0 - acc.x1
+            no_space = (gap <= 1.8) or (seg.plain_text[:1] in ".,;:?!)]”'") or acc.plain_text.endswith(("“", "(", "["))
+            sep = "" if no_space else " "
+            acc_md = f"{acc.md_text}{sep}{seg.md_text}"
+            acc_md = re.sub(r"\*(\s*)\*", r"\1", acc_md)
+            acc_md = re.sub(r"\*\*(\s*)\*\*", r"\1", acc_md)
+            acc = PageLine(
+                x0=min(acc.x0, seg.x0),
+                y0=min(acc.y0, seg.y0),
+                x1=max(acc.x1, seg.x1),
+                y1=max(acc.y1, seg.y1),
+                font_size=statistics.median([acc.font_size, seg.font_size]),
+                is_bold=acc.is_bold and seg.is_bold,
+                is_italic=acc.is_italic and seg.is_italic,
+                md_text=acc_md,
+                plain_text=f"{acc.plain_text}{sep}{seg.plain_text}",
+            )
+        coalesced.append(acc)
+
+    return coalesced
+
+
+def _group_page_lines_into_blocks(
+    lines: list[PageLine], page_num: int, global_body_size: float, global_base_x0: float
+) -> list[RawVisualBlock]:
+    """Reconstruct true typographic paragraphs, headings, and blockquotes from sorted page lines."""
+    if not lines:
+        return []
+
+    long_lines = [ln for ln in lines if len(ln.plain_text) >= 35]
+    if len(long_lines) >= 3:
+        sorted_x0s = sorted(ln.x0 for ln in long_lines)
+        page_x0 = sorted_x0s[int(len(sorted_x0s) * 0.18)]
+        sorted_x1s = sorted(ln.x1 for ln in long_lines)
+        page_x1 = sorted_x1s[int(len(sorted_x1s) * 0.82)]
+        page_body_sz = statistics.median(ln.font_size for ln in long_lines)
+    else:
+        page_x0 = global_base_x0
+        page_x1 = page_x0 + 215.0
+        page_body_sz = global_body_size
+
+    # Estimate typical baseline-to-baseline vertical step
+    steps = [
+        lines[i].y0 - lines[i - 1].y0
+        for i in range(1, len(lines))
+        if 8.0 <= (lines[i].y0 - lines[i - 1].y0) <= 22.0
+    ]
+    normal_step = statistics.median(steps) if steps else 13.7
+
+    groups: list[list[PageLine]] = []
+    cur: list[PageLine] = []
+
+    def _is_heading_line(ln: PageLine, idx: int) -> bool:
+        p = ln.plain_text.strip()
+        if p.isupper() and 3 <= len(p) <= 95 and not p.endswith("."):
+            return True
+        if (ln.is_bold or ln.font_size >= page_body_sz * 1.14) and len(p) <= 95 and not p.endswith((".", "?", "!")):
+            return True
+        # Subheading isolated by vertical space above and below (like "The Creditor-Debtor Relationship as the Basis of / Social Relations")
+        gap_before = (ln.y0 - lines[idx - 1].y0) if idx > 0 else 99.0
+        gap_after = (lines[idx + 1].y0 - ln.y0) if idx + 1 < len(lines) else 99.0
+        if (
+            gap_before > normal_step * 1.45
+            and gap_after > normal_step * 1.45
+            and len(p) < 75
+            and not p.endswith((".", ";", ","))
+            and p[0].isupper()
+        ):
+            return True
+        return False
+
+    def _is_blockquote_line(ln: PageLine, idx: int) -> bool:
+        indented = ln.x0 >= page_x0 + 8.5
+        smaller = ln.font_size <= page_body_sz * 0.91
+        if smaller and indented:
+            return True
+        if not indented:
+            return False
+        # Distinguish sustained blockquote from a normal paragraph's 1-line first-line indent!
+        next_indented = (idx + 1 < len(lines)) and (lines[idx + 1].x0 >= page_x0 + 8.5)
+        prev_indented = (idx > 0) and (lines[idx - 1].x0 >= page_x0 + 8.5) and (ln.y0 - lines[idx - 1].y0 <= normal_step * 1.35)
+        return next_indented or prev_indented
+
+    prev_kind = ""
+    for i, ln in enumerate(lines):
+        if _is_heading_line(ln, i):
+            kind = "heading"
+        elif _is_blockquote_line(ln, i):
+            kind = "blockquote"
+        else:
+            kind = "body"
+
+        if not cur:
+            cur = [ln]
+            prev_kind = kind
+            continue
+
+        prev_ln = cur[-1]
+        y_step = ln.y0 - prev_ln.y0
+
+        # Decide whether `ln` starts a brand-new block
+        start_new = False
+        if kind != prev_kind:
+            start_new = True
+        elif y_step > normal_step * 1.48:
+            # Explicit vertical blank gap (e.g. epigraph gap, section break, multi-paragraph quote break)
+            start_new = True
+        elif kind == "body":
+            has_first_line_indent = (page_x0 + 7.5) <= ln.x0 <= (page_x0 + 26.0)
+            prev_short = prev_ln.x1 < (page_x1 - 16.0)
+            prev_ended_sentence = bool(RE_TERMINAL_PUNCT.search(prev_ln.plain_text))
+            is_list = bool(RE_LIST_START.match(ln.plain_text))
+            if is_list or (has_first_line_indent and (prev_ended_sentence or prev_short)):
+                start_new = True
+        elif kind == "blockquote":
+            # Inside multi-paragraph blockquotes, detect sub-paragraph indent relative to quote margin
+            quote_base_x0 = min(x.x0 for x in cur)
+            if ln.x0 >= quote_base_x0 + 8.0 and bool(RE_TERMINAL_PUNCT.search(prev_ln.plain_text)):
+                start_new = True
+
+        if start_new:
+            groups.append(cur)
+            cur = [ln]
+            prev_kind = kind
+        else:
+            cur.append(ln)
+
+    if cur:
+        groups.append(cur)
+
+    out_blocks: list[RawVisualBlock] = []
+    for grp in groups:
+        body_x0 = statistics.median(x.x0 for x in grp[1:]) if len(grp) >= 2 else grp[0].x0
+        med_sz = statistics.median(x.font_size for x in grp)
+        bold_v = sum(1 for x in grp if x.is_bold) > len(grp) / 2
+        ital_v = sum(1 for x in grp if x.is_italic) > len(grp) * 0.65
+        out_blocks.append(
+            RawVisualBlock(
+                page_num=page_num,
+                x0=body_x0,
+                body_x0=page_x0,
+                y0=grp[0].y0,
+                x1=max(x.x1 for x in grp),
+                y1=grp[-1].y1,
+                font_size=med_sz,
+                page_body_size=page_body_sz,
+                is_bold=bold_v,
+                is_italic_dominant=ital_v,
+                line_count=len(grp),
+                text="\n".join(x.md_text for x in grp),
+            )
+        )
+    return out_blocks
 
 
 def _estimate_book_typography(doc: fitz.Document) -> tuple[float, float]:
@@ -134,10 +405,9 @@ def _estimate_book_typography(doc: fitz.Document) -> tuple[float, float]:
                     x0s.append(float(line["bbox"][0]))
                     for sp in line.get("spans", []):
                         if len(sp.get("text", "").strip()) >= 5:
-                            sizes.append(float(sp.get("size", 11.0)))
+                            sizes.append(float(sp.get("size", 10.0)))
 
-    body_size = statistics.median(sizes) if sizes else 11.0
-    # Use 20th percentile of x0s so indented paragraphs/blockquotes don't skew the true left margin
+    body_size = statistics.median(sizes) if sizes else 10.0
     sorted_x0 = sorted(x0s)
     base_x0 = sorted_x0[int(len(sorted_x0) * 0.2)] if sorted_x0 else 50.0
     return body_size, base_x0
@@ -163,34 +433,20 @@ def _detect_chapters_from_toc_or_headings(
                 ranges.append((cid, title, sp, ep))
             return ranges
 
-    # Fallback heuristic chapter detection for books without embedded PDF outline/bookmarks
     chapter_starts: list[tuple[int, str]] = []
     for p_idx in range(total_pages):
         page = doc[p_idx]
         p_num = p_idx + 1
         p_height = float(page.rect.height)
-        d = page.get_text("dict")
-        top_lines: list[tuple[float, float, str]] = []
-        for b in d.get("blocks", []):
-            if b.get("type") != 0:
-                continue
-            for line in b.get("lines", []):
-                y0 = float(line["bbox"][1])
-                txt = "".join(sp.get("text", "") for sp in line.get("spans", [])).strip()
-                if not txt or len(txt) <= 1 and not txt.isdigit():
-                    continue
-                sz = statistics.median([float(sp.get("size", body_size)) for sp in line.get("spans", []) if sp.get("text", "").strip()] or [body_size])
-                top_lines.append((y0, sz, txt))
-
-        top_lines.sort(key=lambda item: item[0])
-        if not top_lines:
+        lines = _extract_clean_page_lines(page, body_size, "tmp")
+        if not lines:
             continue
 
-        first_y0, first_sz, first_txt = top_lines[0]
-        clean_first = re.sub(r"\s+", " ", first_txt).strip()
+        first_ln = lines[0]
+        clean_first = first_ln.plain_text.strip()
 
-        # Case A: Standard named sections near top of page (Contents, Foreword, Conclusion, Notes, Introduction...)
-        if first_y0 < p_height * 0.35 and clean_first.lower() in (
+        # Case A: Standard named chapters near top of page
+        if first_ln.y0 < p_height * 0.35 and clean_first.lower() in (
             "contents",
             "foreword",
             "preface",
@@ -204,33 +460,31 @@ def _detect_chapters_from_toc_or_headings(
             chapter_starts.append((p_num, clean_first))
             continue
 
-        # Case B: Standalone chapter number followed by ALL-CAPS or large chapter title (like Semiotext(e)!)
-        if first_y0 < p_height * 0.30 and RE_CHAPTER_NUM_ONLY.match(clean_first) and len(top_lines) >= 2:
+        # Case B: Standalone chapter number followed by ALL-CAPS or large chapter title lines
+        if first_ln.y0 < p_height * 0.30 and RE_CHAPTER_NUM_ONLY.match(clean_first) and len(lines) >= 2:
             title_parts = [clean_first + "."]
-            for ny0, nsz, ntxt in top_lines[1:4]:
-                if ny0 < p_height * 0.38 and (ntxt.isupper() or nsz >= body_size * 1.12) and len(ntxt) < 70:
-                    title_parts.append(ntxt.title() if ntxt.isupper() else ntxt)
+            for nxt in lines[1:5]:
+                if nxt.y0 < p_height * 0.36 and (nxt.plain_text.isupper() or nxt.font_size >= body_size * 1.1) and len(nxt.plain_text) < 70:
+                    title_parts.append(nxt.plain_text.title() if nxt.plain_text.isupper() else nxt.plain_text)
                 else:
                     break
             if len(title_parts) > 1:
                 chapter_starts.append((p_num, " ".join(title_parts)))
                 continue
 
-        # Case C: Unnumbered ALL-CAPS chapter opening after a blank page or generous sinkage (top sink > 10% and < 28%)
+        # Case C: Unnumbered ALL-CAPS chapter opening after a blank page (e.g., Chapter 1 on PDF page 12!)
         if (
-            p_idx > 2
-            and p_height * 0.10 <= first_y0 <= p_height * 0.25
+            p_idx >= 2
+            and p_height * 0.08 <= first_ln.y0 <= p_height * 0.28
             and clean_first.isupper()
-            and 8 <= len(clean_first) <= 55
-            and first_sz >= body_size * 1.05
+            and 6 <= len(clean_first) <= 60
         ):
-            # Check if previous page was blank (classic book design!)
-            prev_txt = doc[p_idx - 1].get_text("text").strip()
-            if len(prev_txt) < 10:
+            prev_lines = _extract_clean_page_lines(doc[p_idx - 1], body_size, "tmp")
+            if not prev_lines:
                 title_parts = [clean_first.title()]
-                for ny0, _, ntxt in top_lines[1:3]:
-                    if ny0 - first_y0 < 45 and ntxt.isupper() and len(ntxt) < 55:
-                        title_parts.append(ntxt.title())
+                for nxt in lines[1:4]:
+                    if nxt.y0 - first_ln.y0 < 55 and nxt.plain_text.isupper() and len(nxt.plain_text) < 60:
+                        title_parts.append(nxt.plain_text.title())
                     else:
                         break
                 chapter_starts.append((p_num, " ".join(title_parts)))
@@ -263,6 +517,7 @@ def _parse_endnotes_chapter(
     doc: fitz.Document,
     start_page: int,
     end_page: int,
+    body_size: float,
     chapter_map_by_title: dict[str, str],
     default_chapters: list[str],
 ) -> dict[str, OriginalEndnote]:
@@ -288,50 +543,38 @@ def _parse_endnotes_chapter(
         current_lines = []
 
     for p_num in range(start_page, end_page + 1):
-        page = doc[p_num - 1]
-        p_height = float(page.rect.height)
-        d = page.get_text("dict")
-        for b in d.get("blocks", []):
-            if b.get("type") != 0:
+        lines = _extract_clean_page_lines(doc[p_num - 1], body_size, "notes")
+        for ln in lines:
+            txt = ln.plain_text
+            if txt.lower() in ("notes", "endnotes"):
                 continue
-            for line in b.get("lines", []):
-                y0, y1 = float(line["bbox"][1]), float(line["bbox"][3])
-                txt = normalize_unicode_and_ligatures(
-                    "".join(sp.get("text", "") for sp in line.get("spans", []))
-                ).strip()
-                if not txt or is_running_folio_line(txt, y0, y1, p_height):
-                    continue
-                if txt.lower() in ("notes", "endnotes"):
-                    continue
 
-                # Check if line switches chapter heading inside Notes section
-                matched_cid = None
-                for t_key, cid in chapter_map_by_title.items():
-                    if t_key and (txt.lower() in t_key or t_key in txt.lower()) and len(txt) < 80:
-                        matched_cid = cid
-                        break
-                if matched_cid:
+            matched_cid = None
+            for t_key, cid in chapter_map_by_title.items():
+                if t_key and (txt.lower() in t_key or t_key in txt.lower()) and len(txt) < 80:
+                    matched_cid = cid
+                    break
+            if matched_cid:
+                _flush()
+                active_chapter_id = matched_cid
+                if active_chapter_id in default_chapters:
+                    chapter_idx = default_chapters.index(active_chapter_id)
+                continue
+
+            m = RE_NOTE_LINE_START.match(txt)
+            if m:
+                new_num = m.group(1)
+                if new_num == "1" and current_marker and int(current_marker) > 1:
                     _flush()
-                    active_chapter_id = matched_cid
-                    if active_chapter_id in default_chapters:
-                        chapter_idx = default_chapters.index(active_chapter_id)
-                    continue
-
-                m = RE_NOTE_LINE_START.match(txt)
-                if m:
-                    new_num = m.group(1)
-                    # If note numbering resets back to 1 without explicit subheading, advance chapter
-                    if new_num == "1" and current_marker and int(current_marker) > 1:
-                        _flush()
-                        if chapter_idx + 1 < len(default_chapters):
-                            chapter_idx += 1
-                            active_chapter_id = default_chapters[chapter_idx]
-                    else:
-                        _flush()
-                    current_marker = new_num
-                    current_lines = [m.group(2)]
-                elif current_marker:
-                    current_lines.append(txt)
+                    if chapter_idx + 1 < len(default_chapters):
+                        chapter_idx += 1
+                        active_chapter_id = default_chapters[chapter_idx]
+                else:
+                    _flush()
+                current_marker = new_num
+                current_lines = [m.group(2)]
+            elif current_marker:
+                current_lines.append(txt)
 
     _flush()
     return notes
@@ -361,77 +604,24 @@ def parse_pdf_to_ast(pdf_path: Path, book_title: str = "", author: str = "") -> 
         for order_idx, (cid, ch_title, sp, ep) in enumerate(chapter_ranges):
             if cid == "notes":
                 original_notes.update(
-                    _parse_endnotes_chapter(doc, sp, ep, title_to_cid, content_chapter_ids)
+                    _parse_endnotes_chapter(doc, sp, ep, body_size, title_to_cid, content_chapter_ids)
                 )
                 continue
-            if cid == "contents":
-                # Skip raw Table of Contents page noise; HTML reader builds an interactive live TOC!
-                continue
+            if cid in ("contents", "frontmatter"):
+                # Keep copyright/title page out of main philosophical translation loop unless no other chapters exist
+                if cid == "contents" or len(content_chapter_ids) >= 1:
+                    continue
 
             visual_blocks: list[RawVisualBlock] = []
             for p_num in range(sp, ep + 1):
-                page = doc[p_num - 1]
-                p_height = float(page.rect.height)
-                if not page.get_text("text").strip():
+                p_lines = _extract_clean_page_lines(doc[p_num - 1], body_size, cid)
+                if not p_lines:
                     continue
+                visual_blocks.extend(_group_page_lines_into_blocks(p_lines, p_num, body_size, base_x0))
 
-                d = page.get_text("dict")
-                for b in d.get("blocks", []):
-                    if b.get("type") != 0:
-                        continue
-                    lines_out: list[str] = []
-                    line_sizes: list[float] = []
-                    line_x0s: list[float] = []
-                    bold_votes = 0
-                    italic_votes = 0
-
-                    for line in b.get("lines", []):
-                        lx0, ly0, _, ly1 = (float(v) for v in line["bbox"])
-                        raw_plain = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
-                        if not raw_plain or is_running_folio_line(raw_plain, ly0, ly1, p_height):
-                            continue
-                        # Ignore tiny marginal scanner/OCR speckle noise (<3 non-word chars at extreme page edges)
-                        if len(raw_plain) <= 3 and not any(c.isalnum() for c in raw_plain):
-                            continue
-
-                        md_line, l_size, l_bold, l_italic = _format_line_spans(line.get("spans", []), body_size, cid)
-                        if not md_line:
-                            continue
-                        lines_out.append(md_line)
-                        line_sizes.append(l_size)
-                        line_x0s.append(lx0)
-                        if l_bold:
-                            bold_votes += 1
-                        if l_italic:
-                            italic_votes += 1
-
-                    if not lines_out:
-                        continue
-
-                    joined_raw = "\n".join(lines_out)
-                    # Determine second-line/body x0 of the block (first-line indent has larger x0 only on line 0!)
-                    representative_x0 = (
-                        statistics.median(line_x0s[1:]) if len(line_x0s) >= 2 else line_x0s[0]
-                    )
-                    med_size = statistics.median(line_sizes) if line_sizes else body_size
-
-                    visual_blocks.append(
-                        RawVisualBlock(
-                            page_num=p_num,
-                            x0=representative_x0,
-                            y0=float(b["bbox"][1]),
-                            x1=float(b["bbox"][2]),
-                            y1=float(b["bbox"][3]),
-                            font_size=med_size,
-                            is_bold=bold_votes > len(lines_out) / 2,
-                            is_italic_dominant=italic_votes > len(lines_out) * 0.65,
-                            text=joined_raw,
-                        )
-                    )
-
-            # Classify and stitch blocks across pages
             ast_blocks: list[ASTBlock] = []
             block_seq = 1
+            norm_ch_title = re.sub(r"^\d+\.\s*", "", ch_title).lower()
 
             for vb in visual_blocks:
                 cleaned = dehyphenate_linebreaks(vb.text)
@@ -440,38 +630,39 @@ def parse_pdf_to_ast(pdf_path: Path, book_title: str = "", author: str = "") -> 
                 if not plain_no_md:
                     continue
 
-                # Skip duplicate chapter title banner at start of chapter
-                if (
-                    vb.page_num == sp
-                    and len(ast_blocks) == 0
-                    and (
-                        plain_no_md.lower() == ch_title.lower()
+                # Skip duplicate chapter title lines on opening page of chapter
+                if vb.page_num == sp and len(ast_blocks) == 0:
+                    if (
+                        plain_no_md.lower() in norm_ch_title
+                        or norm_ch_title in plain_no_md.lower()
                         or RE_CHAPTER_NUM_ONLY.match(plain_no_md)
-                    )
-                ):
-                    continue
+                    ):
+                        continue
 
-                # Classify block type
                 is_all_caps_heading = (
                     plain_no_md.isupper()
-                    and 4 <= len(plain_no_md) <= 110
+                    and 3 <= len(plain_no_md) <= 115
                     and not plain_no_md.endswith(".")
                 )
-                is_bold_heading = (
-                    (vb.is_bold or vb.font_size >= body_size * 1.14)
-                    and len(plain_no_md) <= 120
+                is_sub_heading = (
+                    (vb.is_bold or vb.font_size >= vb.page_body_size * 1.13)
+                    and vb.line_count <= 3
+                    and len(plain_no_md) <= 115
                     and not plain_no_md.endswith((".", "?", "!"))
                 )
-                is_indented_quote = (vb.x0 >= base_x0 + 11.0) and len(plain_no_md) > 40
+                is_indented_quote = (
+                    (vb.x0 >= vb.body_x0 + 8.5 and vb.line_count >= 2)
+                    or (vb.x0 >= vb.body_x0 + 8.5 and vb.font_size <= vb.page_body_size * 0.91)
+                )
                 is_epigraph = (
                     len(ast_blocks) <= 3
-                    and (vb.is_italic_dominant or "—" in plain_no_md or plain_no_md.startswith("-"))
-                    and vb.x0 >= base_x0 + 8.0
-                    and len(plain_no_md) < 360
+                    and (vb.is_italic_dominant or "—" in plain_no_md or " -" in plain_no_md)
+                    and vb.x0 >= vb.body_x0 + 7.5
+                    and len(plain_no_md) < 380
                 )
-                is_list_item = bool(re.match(r"^(?:\d{1,2}[.)]|[•\-–])\s+", plain_no_md))
+                is_list_item = bool(RE_LIST_START.match(plain_no_md))
 
-                if is_all_caps_heading or is_bold_heading:
+                if is_all_caps_heading or is_sub_heading:
                     btype = BlockType.SECTION_HEADING
                     cleaned = plain_no_md.title() if is_all_caps_heading else plain_no_md
                 elif is_epigraph:
@@ -483,7 +674,7 @@ def parse_pdf_to_ast(pdf_path: Path, book_title: str = "", author: str = "") -> 
                 else:
                     btype = BlockType.PARAGRAPH
 
-                # Check cross-page stitching with previous block
+                # Cross-page stitching across consecutive non-blank pages
                 if ast_blocks and ast_blocks[-1].pages[-1] == vb.page_num - 1:
                     prev_blk = ast_blocks[-1]
                     if should_stitch_across_page(prev_blk.en_raw, prev_blk.type.value, cleaned, btype.value):

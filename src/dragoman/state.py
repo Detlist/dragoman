@@ -38,10 +38,15 @@ def apply_source_fixes(en_raw: str, fixes: list[SourceFix]) -> str:
 
 
 def compute_terms_subset_hash(entries: list[GlossaryEntry]) -> str:
-    """Compute a deterministic hash over ONLY the glossary entries matched in a specific block."""
-    if not entries:
+    """Compute a deterministic hash over ONLY canonical `locked=True` glossary entries matched in a block.
+
+    Runtime auto-learned `proposed_terms` (`locked=False`) are intentionally excluded so that
+    discovering new secondary terms in later chapters never retroactively invalidates completed blocks.
+    """
+    locked_entries = [e for e in entries if e.locked]
+    if not locked_entries:
         return "empty"
-    fps = sorted(e.fingerprint() for e in entries)
+    fps = sorted(e.fingerprint() for e in locked_entries)
     return hashlib.sha256("|".join(fps).encode("utf-8")).hexdigest()[:16]
 
 

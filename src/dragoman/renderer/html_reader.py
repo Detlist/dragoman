@@ -220,6 +220,9 @@ def build_interactive_html_reader(
 
         rows_html: list[str] = []
         for blk in ch.blocks:
+            # Skip OCR noise/footer blocks intentionally resolved to empty string
+            if blk.status.value != "pending" and not blk.zh.strip():
+                continue
             total_blocks += 1
             if blk.zh.strip():
                 translated_blocks += 1

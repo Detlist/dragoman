@@ -111,12 +111,14 @@ class DragomanConfig(BaseModel):
                 provider="gemini_api",
                 model="gemini-2.5-pro",
                 temperature=0.15,
+                thinking_budget=4096,
                 use_context_cache=False,
             ),
             "translate": StageRoute(
                 provider="gemini_api",
                 model="gemini-2.5-pro",
                 temperature=0.2,
+                thinking_budget=1536,
                 use_context_cache=True,
                 use_batch=False,
             ),
@@ -124,6 +126,7 @@ class DragomanConfig(BaseModel):
                 provider="gemini_api",
                 model="gemini-2.5-flash",
                 temperature=0.1,
+                thinking_budget=0,
                 use_context_cache=False,
             ),
         }

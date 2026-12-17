@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import shutil
 from pathlib import Path
@@ -31,6 +32,23 @@ console = Console()
 def _slugify(name: str) -> str:
     s = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "-", name).strip("-").lower()
     return s or "book"
+
+
+def _autoload_dotenv(workspace_dir: Path) -> None:
+    """Load key=value pairs from workspace `.env` or current directory `.env` if not already in os.environ."""
+    for candidate in (workspace_dir / ".env", Path.cwd() / ".env", workspace_dir.parent.parent / ".env"):
+        if candidate.is_file():
+            for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip("'\"")
+                if k and k not in os.environ:
+                    os.environ[k] = v
 
 
 @app.command()
@@ -94,6 +112,7 @@ def parse(
 ) -> None:
     """Re-parse source.pdf into AST while preserving all existing translations and locked blocks."""
     ws = ProjectWorkspace(dir)
+    _autoload_dotenv(ws.root)
     cfg = ws.load_config()
     pdf_file = ws.root / cfg.source_pdf
     ast = parse_pdf_to_ast(pdf_file, book_title=title, author=author)
@@ -112,6 +131,7 @@ def estimate(
 ) -> None:
     """Estimate token consumption and USD cost across Gemini, DeepSeek, and Claude before spending API credits."""
     ws = ProjectWorkspace(dir)
+    _autoload_dotenv(ws.root)
     cfg = ws.load_config()
     rep = estimate_book_cost(ws, cfg)
 
@@ -144,6 +164,7 @@ def bible(
 ) -> None:
     """Run Pass 1 global scan to build `02_bible/book_bible.yaml` (core philosophy concepts, works, chapter summaries)."""
     ws = ProjectWorkspace(dir)
+    _autoload_dotenv(ws.root)
     cfg = ws.load_config()
     route = cfg.routing["bible_scan"]
     console.print(f"[cyan]Running Pass 1 Global Book Bible Scan via {route.provider} ({route.model})...[/cyan]")
@@ -162,11 +183,17 @@ def translate(
     dir: Path = typer.Option(Path("."), "--dir", "-d", help="Book project workspace directory"),
     chapter: Optional[str] = typer.Option(None, "--chapter", "-c", help="Translate only a specific chapter ID (e.g. ch01)"),
     block: Optional[str] = typer.Option(None, "--block", "-b", help="Translate only specific comma-separated block IDs"),
+    sync_glossary: bool = typer.Option(
+        False,
+        "--sync-glossary",
+        help="Re-translate non-locked blocks whose matched locked glossary terms changed (default: false, pure checkpoint resume)",
+    ),
     force: bool = typer.Option(False, "--force", "-f", help="Re-translate even already-translated or locked blocks"),
     no_endnotes: bool = typer.Option(False, "--no-endnotes", help="Skip translating author original endnotes"),
 ) -> None:
     """Run Pass 2 incremental sliding-window translation loop with dynamic glossary & scholarly annotations."""
     ws = ProjectWorkspace(dir)
+    _autoload_dotenv(ws.root)
     cfg = ws.load_config()
     only_ids = {s.strip() for s in block.split(",") if s.strip()} if block else None
     engine = BookTranslator(ws, cfg)
@@ -176,6 +203,7 @@ def translate(
             chapter_filter=chapter,
             only_block_ids=only_ids,
             force=force,
+            sync_glossary=sync_glossary,
             translate_endnotes=not no_endnotes,
             on_progress=lambda msg: console.print(f"[cyan]→[/cyan] {msg}"),
         )
@@ -201,6 +229,7 @@ def batch_export(
 ) -> None:
     """Export pending translation chunks as a Gemini Batch API JSONL file (for 50% cost discount)."""
     ws = ProjectWorkspace(dir)
+    _autoload_dotenv(ws.root)
     cfg = ws.load_config()
     out_file = out or (ws.dist_dir / f"{cfg.book_slug}_gemini_batch.jsonl")
     count = BookTranslator(ws, cfg).export_gemini_batch_jsonl(out_file)
@@ -213,6 +242,7 @@ def build(
 ) -> None:
     """Zero-LLM sub-second build: compile state YAML into interactive scholarly HTML reader & cleaned Markdown."""
     ws = ProjectWorkspace(dir)
+    _autoload_dotenv(ws.root)
     cfg = ws.load_config()
     bible_data = ws.load_bible()
     chapters = ws.load_all_chapter_states()
@@ -256,7 +286,14 @@ def run(
     target_dir = (dir or Path("books") / slug).resolve()
     init(pdf_path=pdf_path, dir=target_dir, title="", author="")
     bible(dir=target_dir)
-    translate(dir=target_dir, chapter=None, block=None, force=False, no_endnotes=False)
+    translate(
+        dir=target_dir,
+        chapter=None,
+        block=None,
+        sync_glossary=False,
+        force=False,
+        no_endnotes=False,
+    )
     build(dir=target_dir)
 
 

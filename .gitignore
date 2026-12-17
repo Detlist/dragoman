@@ -13,9 +13,7 @@ dist_pkg/
 .vscode/
 .idea/
 
-# Local workspace book artifacts & secrets
+# Local workspace book projects & secrets
 .env
-books/*/source.pdf
-books/*/dist/
-books/*/.dragoman/
+books/
 .pytest_cache/

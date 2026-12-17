@@ -373,8 +373,13 @@ async def test_surgical_glossary_invalidation_and_cli_commands(
     ws.save_bible(bible)
 
     calls_before = fake_prov.translate_calls
-    delta_stats = await engine.translate_book()
-    # Only the single chunk containing "Anti-Oedipus" should re-run; earlier chunks must be skipped!
+    # Default checkpoint resume must NEVER re-run already-completed blocks even if glossary changed!
+    resume_stats = await engine.translate_book(sync_glossary=False)
+    assert resume_stats["chunks_translated"] == 0
+    assert fake_prov.translate_calls == calls_before
+
+    # Explicit sync_glossary=True surgically re-runs ONLY the single chunk containing "Anti-Oedipus"
+    delta_stats = await engine.translate_book(sync_glossary=True)
     assert delta_stats["chunks_translated"] == 1
     assert delta_stats["chunks_skipped"] >= 1
     assert fake_prov.translate_calls == calls_before + 1

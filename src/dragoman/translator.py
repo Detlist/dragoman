@@ -69,8 +69,13 @@ def build_chunk_user_prompt(
     chapter: ChapterState,
     bible: BookBible,
     active_entries: list[GlossaryEntry],
+    target_blocks_override: list[BlockState] | None = None,
 ) -> str:
-    """Construct the per-chunk sandwich prompt (<chapter_summary>, <active_term_cards>, <prev>, <target>, <next>)."""
+    """Construct the per-chunk sandwich prompt (<chapter_summary>, <active_term_cards>, <prev>, <target>, <next>).
+
+    If `target_blocks_override` is passed (partial-chunk checkpoint resume), already-completed blocks
+    inside the chunk are moved to `<prev_context_readonly>` so completed blocks are NEVER re-translated.
+    """
     parts: list[str] = []
 
     ch_sum = bible.chapter_summaries.get(chapter.chapter_id)
@@ -97,20 +102,30 @@ def build_chunk_user_prompt(
             + "\n</active_term_cards>"
         )
 
-    if chunk.prev_indices:
-        prev_items = []
-        for idx in chunk.prev_indices:
-            b = chapter.blocks[idx]
+    actual_targets = target_blocks_override if target_blocks_override is not None else chunk.target_blocks
+    target_ids = {b.id for b in actual_targets}
+
+    prev_items = []
+    for idx in chunk.prev_indices:
+        b = chapter.blocks[idx]
+        prev_items.append({"id": b.id, "en": b.en_cleaned or b.en_raw, "zh": b.zh})
+    # Any already-completed blocks inside this chunk preceding the pending blocks become read-only context
+    for b in chunk.target_blocks:
+        if b.id in target_ids:
+            break
+        if b.zh.strip():
             prev_items.append({"id": b.id, "en": b.en_cleaned or b.en_raw, "zh": b.zh})
+
+    if prev_items:
         parts.append(
             "<prev_context_readonly>\n"
-            + json.dumps(prev_items, ensure_ascii=False, indent=2)
+            + json.dumps(prev_items[-3:], ensure_ascii=False, indent=2)
             + "\n</prev_context_readonly>"
         )
 
     target_items = [
         {"id": b.id, "type": b.type.value, "en": b.en_raw}
-        for b in chunk.target_blocks
+        for b in actual_targets
     ]
     parts.append(
         "<target_blocks_to_translate>\n"
@@ -134,6 +149,8 @@ def build_chunk_user_prompt(
 
 def _preserve_missing_note_markers(en_raw: str, zh: str) -> str:
     """Safety net ensuring no original endnote marker [^...] is ever lost in translation."""
+    if not zh.strip():
+        return ""
     expected = re.findall(r"\[\^[A-Za-z0-9_]+\]", en_raw)
     for marker in expected:
         if marker not in zh:
@@ -141,26 +158,71 @@ def _preserve_missing_note_markers(en_raw: str, zh: str) -> str:
     return zh
 
 
+def _block_needs_translation(
+    blk: BlockState,
+    matcher: GlossaryMatcher,
+    *,
+    force: bool = False,
+    sync_glossary: bool = False,
+    only_block_ids: set[str] | None = None,
+) -> bool:
+    """Determine if a single block needs LLM translation.
+
+    In default checkpoint-resume mode (`force=False, sync_glossary=False`), ANY block that
+    has already been translated (`status != PENDING`) is strictly skipped so completed blocks never re-run.
+    """
+    if only_block_ids is not None and blk.id not in only_block_ids:
+        return False
+    if blk.status == TranslationStatus.LOCKED and not force:
+        return False
+    if force:
+        return True
+    if blk.status == TranslationStatus.PENDING:
+        return True
+    # Already translated (AUTO or REVIEWED): skip unless user explicitly asked to sync edited locked glossary terms
+    if sync_glossary:
+        matched = matcher.match_text(blk.en_raw)
+        return blk.terms_subset_hash != compute_terms_subset_hash(matched)
+    return False
+
+
+def _pending_blocks_in_chunk(
+    chunk: TranslationChunk,
+    matcher: GlossaryMatcher,
+    *,
+    force: bool = False,
+    sync_glossary: bool = False,
+    only_block_ids: set[str] | None = None,
+) -> list[BlockState]:
+    return [
+        blk
+        for blk in chunk.target_blocks
+        if _block_needs_translation(
+            blk,
+            matcher,
+            force=force,
+            sync_glossary=sync_glossary,
+            only_block_ids=only_block_ids,
+        )
+    ]
+
+
 def _chunk_needs_translation(
     chunk: TranslationChunk,
     matcher: GlossaryMatcher,
     force: bool = False,
+    sync_glossary: bool = False,
     only_block_ids: set[str] | None = None,
 ) -> bool:
-    for blk in chunk.target_blocks:
-        if only_block_ids is not None and blk.id not in only_block_ids:
-            continue
-        if blk.status == TranslationStatus.LOCKED and not force:
-            continue
-        if force:
-            return True
-        if blk.status == TranslationStatus.PENDING or not blk.zh.strip():
-            return True
-        matched = matcher.match_text(blk.en_raw)
-        current_terms_hash = compute_terms_subset_hash(matched)
-        if blk.terms_subset_hash != current_terms_hash:
-            return True
-    return False
+    return bool(
+        _pending_blocks_in_chunk(
+            chunk,
+            matcher,
+            force=force,
+            sync_glossary=sync_glossary,
+            only_block_ids=only_block_ids,
+        )
+    )
 
 
 class EndnotesBatchOutput(BaseModel):
@@ -180,6 +242,7 @@ class BookTranslator:
         chapter_filter: str | None = None,
         only_block_ids: set[str] | None = None,
         force: bool = False,
+        sync_glossary: bool = False,
         translate_endnotes: bool = True,
         on_progress: Callable[[str], None] | None = None,
     ) -> dict[str, int | float]:
@@ -197,7 +260,7 @@ class BookTranslator:
 
         route = self.cfg.routing["translate"]
         prov_cfg = self.cfg.providers[route.provider]
-        provider = build_provider(prov_cfg)
+        provider = None
 
         matcher = GlossaryMatcher(bible.glossary)
         static_sys_prompt = build_static_translation_system_prompt(bible, matcher)
@@ -219,18 +282,34 @@ class BookTranslator:
 
             chunks = build_chapter_chunks(ch_state, self.cfg.chunking)
             for chunk in chunks:
-                if not _chunk_needs_translation(chunk, matcher, force=force, only_block_ids=only_block_ids):
+                pending_targets = _pending_blocks_in_chunk(
+                    chunk,
+                    matcher,
+                    force=force,
+                    sync_glossary=sync_glossary,
+                    only_block_ids=only_block_ids,
+                )
+                if not pending_targets:
                     stats["chunks_skipped"] += 1
                     continue
 
                 if on_progress:
                     on_progress(
-                        f"Translating {chunk.chunk_id} ({len(chunk.target_blocks)} blocks, ~{chunk.estimated_target_tokens} tok)..."
+                        f"Translating {chunk.chunk_id} ({len(pending_targets)}/{len(chunk.target_blocks)} pending blocks)..."
                     )
 
-                combined_en = "\n".join(b.en_raw for b in chunk.target_blocks)
+                combined_en = "\n".join(b.en_raw for b in pending_targets)
                 active_entries = matcher.match_text(combined_en)
-                user_prompt = build_chunk_user_prompt(chunk, ch_state, bible, active_entries)
+                user_prompt = build_chunk_user_prompt(
+                    chunk,
+                    ch_state,
+                    bible,
+                    active_entries,
+                    target_blocks_override=pending_targets,
+                )
+
+                if provider is None:
+                    provider = build_provider(prov_cfg)
 
                 resp, metrics = await provider.generate_structured(
                     model=route.model,
@@ -282,15 +361,20 @@ class BookTranslator:
                 if bible_dirty:
                     matcher = GlossaryMatcher(bible.glossary)
 
-                # Apply outputs back to chapter state respecting LOCKED blocks
+                # Apply outputs back to chapter state ONLY for pending_targets (never clobbering completed/locked blocks!)
+                pending_id_set = {b.id for b in pending_targets}
                 for idx in chunk.target_indices:
                     blk = ch_state.blocks[idx]
-                    if only_block_ids is not None and blk.id not in only_block_ids:
+                    if blk.id not in pending_id_set:
                         continue
                     if blk.status == TranslationStatus.LOCKED and not force:
                         continue
                     out_item = out_by_id.get(blk.id)
                     if out_item is None:
+                        # If tiny OCR-garbage/footer line (< 60 chars) was intentionally omitted by model, mark AUTO empty
+                        if len(blk.en_raw.strip()) < 60:
+                            blk.zh = ""
+                            blk.status = TranslationStatus.AUTO
                         continue
 
                     blk_matched = matcher.match_text(blk.en_raw)

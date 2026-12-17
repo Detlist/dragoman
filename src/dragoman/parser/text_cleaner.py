@@ -68,19 +68,19 @@ LIGATURE_MAP = str.maketrans(
         "\ufb02": "fl",
         "\ufb03": "ffi",
         "\ufb04": "ffl",
-        "\u00ad": "",  # soft hyphen
         "\u200b": "",  # zero-width space
     }
 )
 
-# Running header / footer folio patterns: e.g. "14 / The Making of..." or "Foreword / 9" or bare "13"
+# Running header / footer folio patterns:
+# Handles spaced OCR digits ("1 1 6 / The Making...") and OCR '1'-for-'/' ("761 The Making...", "...Life 1 1 7")
 RE_FOLIO_SLASH = re.compile(
-    r"^\s*(?:\d{1,4}\s*[/|I]\s*.{2,75}|.{2,75}\s*[/|I]\s*\d{1,4})\s*$"
+    r"^\s*(?:(?:\d\s*){1,4}[/|I1]\s+[A-Za-z].{2,75}|.{4,75}\s+[/|I1]\s*(?:\d\s*){1,4})\s*$"
 )
-RE_BARE_PAGE_NUM = re.compile(r"^\s*\d{1,4}\s*$")
+RE_BARE_PAGE_NUM = re.compile(r"^\s*(?:\d\s*){1,4}\s*$")
 
-# Line-end hyphenation (including embedded-OCR replacement glyph '\ufffd' used for hyphens)
-RE_LINE_HYPHEN = re.compile(r"([A-Za-zÀ-ÿ]{2,})[-‐‑\ufffd]\s*\n\s*([A-Za-zÀ-ÿ]{2,})")
+# Line-end hyphenation (including Unicode soft-hyphen '\u00ad' and embedded-OCR replacement glyph '\ufffd')
+RE_LINE_HYPHEN = re.compile(r"([A-Za-zÀ-ÿ]{2,})[-‐‑\u00ad\ufffd]\s*\n\s*([A-Za-zÀ-ÿ]{2,})")
 
 # Embedded-OCR mangled post-punctuation superscript note numbers:
 # e.g., "UNEDIC,l " -> "UNEDIC,[^1] ", "revenue.2 " -> "revenue.[^2] ", 'scale,"Il ' -> 'scale,"[^11] '
@@ -93,8 +93,9 @@ RE_TERMINAL_PUNCT = re.compile(r"[.?!:…][”\"'’\)\]]*(?:\[\^[A-Za-z0-9_]+\]
 
 
 def normalize_unicode_and_ligatures(text: str) -> str:
-    """Replace typographic ligatures and normalize erratic whitespace."""
+    """Replace typographic ligatures, strip control characters, and normalize erratic dashes."""
     text = text.translate(LIGATURE_MAP)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", text)
     # Replace em-dash artifacts like "---" or "--" with clean em-dash "—"
     text = re.sub(r"(?<!-)-{2,3}(?!-)", "—", text)
     return text
@@ -106,6 +107,9 @@ def dehyphenate_linebreaks(text: str) -> str:
     def _replacer(match: re.Match[str]) -> str:
         left, right = match.group(1), match.group(2)
         left_clean = left.lower()
+        # Suspended hyphen constructions like "long- and short-term"
+        if right.lower() in ("and", "or"):
+            return f"{left}- {right}"
         # Preserve hyphen if right part is capitalized (e.g., Anti-Oedipus) or prefix is productive
         if right[0].isupper() or left_clean in KEEP_HYPHEN_PREFIXES:
             return f"{left}-{right}"
@@ -114,6 +118,8 @@ def dehyphenate_linebreaks(text: str) -> str:
     # Apply twice to handle consecutive hyphenated lines
     text = RE_LINE_HYPHEN.sub(_replacer, text)
     text = RE_LINE_HYPHEN.sub(_replacer, text)
+    # Remove any remaining mid-line soft hyphens
+    text = text.replace("\u00ad", "")
     # Collapse remaining single line breaks within a paragraph into spaces
     text = re.sub(r"\s*\n\s*", " ", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
@@ -174,19 +180,15 @@ def is_running_folio_line(line: str, y0: float, y1: float, page_height: float) -
     stripped = line.strip()
     if not stripped:
         return True
-    in_margin_band = (y0 < page_height * 0.11) or (y1 > page_height * 0.88)
-    if not in_margin_band:
+    in_top_band = y0 < page_height * 0.09
+    in_bottom_band = y1 > page_height * 0.88
+    if not (in_top_band or in_bottom_band):
         return False
-    if RE_BARE_PAGE_NUM.match(stripped):
-        return True
     if RE_FOLIO_SLASH.match(stripped):
         return True
-    if len(stripped) < 65 and any(
-        stripped.lower().startswith(prefix) for prefix in ("chapter ", "foreword", "conclusion", "notes")
-    ):
-        # Short running header/footer at extreme top/bottom
-        if y0 < page_height * 0.08 or y1 > page_height * 0.90:
-            return True
+    # Bare page numbers sit in the bottom footer band or extreme top edge (< 6% height)
+    if RE_BARE_PAGE_NUM.match(stripped) and (in_bottom_band or y0 < page_height * 0.06):
+        return True
     return False
 
 

@@ -58,6 +58,8 @@ def export_markdown_editions(
         bi_lines.append(f"\n---\n\n## {zh_title} ({ch.title_en})\n")
 
         for blk in ch.blocks:
+            if blk.status.value != "pending" and not blk.zh.strip():
+                continue
             clean_en = blk.en_cleaned or blk.en_raw
             zh_txt = blk.zh or "*(待译)*"
 
